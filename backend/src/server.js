@@ -49,7 +49,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const server = createServer(app);
       attachLiveBallFeed(server, { database: prisma, eventHub: matchEventHub });
       server.once('error', reject);
-      server.listen(env.PORT, () => resolve(server));
+      server.listen(env.PORT, '0.0.0.0', () => resolve(server));
     }),
   }).then(({ shutdown }) => {
     let shuttingDown = false;
