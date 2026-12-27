@@ -47,6 +47,7 @@ The backend runs as a single Node.js process hosting the Express REST API, `/ws`
      - `JWT_SECRET` — Random secret string of at least 32 characters
    - **Optional:**
      - `PORT` (default `3000`), `JWT_EXPIRES_IN` (default `1h`)
+     - `CORS_ORIGIN` — Comma-separated production frontend origins for CORS (`http://localhost:5173` and `http://127.0.0.1:5173` are always allowed)
      - `ADMIN_NAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` — Bootstrap `ADMIN` account created by `prisma db seed` (`ADMIN_PASSWORD` must be at least 10 characters when set)
      - `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` — OpenAI-compatible chat completions provider (must all be set together; when omitted, commentary uses rule-based fallback and chat uses local moderation)
      - `AI_PROVIDER_TIMEOUT_MS` (`15000`), `AI_INTERACTIVE_QUEUE_LIMIT` (`20`), `AI_COMMENTARY_REQUESTS_PER_DAY` (`1000`), `AI_RATE_LIMIT_FALLBACK_MS` (`60000`), `AI_RATE_LIMIT_MAX_BACKOFF_MS` (`86400000`)
@@ -80,7 +81,7 @@ Build and test commands:
 # Full build (frontend Vite bundle + backend syntax checks)
 npm run build
 
-# Backend unit & route test suite (131 tests, uses mocked DB/provider doubles)
+# Backend unit & route test suite (133 tests, uses mocked DB/provider doubles)
 npm test --workspace backend
 
 # Frontend live-state unit tests (8 tests)
@@ -109,12 +110,13 @@ node --test frontend/src/hooks/live-match-state.test.js
 | `GET /api/matches/:id/leaderboard` | Public | Ranked prediction leaderboard |
 | `GET /api/matches/:id/chat` | Public | Paginated fan chat history |
 | `POST /api/matches/:id/chat` | Authenticated | Submit moderated fan chat message |
-| `POST /api/matches/:id/ask` | Public | Ask a question answered from persisted match facts |
+| `POST /api/matches/:id/ask` | Public (IP rate-limited) | Ask a question answered from persisted match facts (`503` if AI provider is unavailable) |
 
 ### WebSocket Connection & Reconnect (`/ws`)
 
-- Clients connect to `/ws?matchId=<id>&since=<lastSeq>` (default `since=0`).
-- On upgrade, the backend subscribes to `matchEventHub` in buffering mode, reads `Match.nextBallSeq`, replays persisted deliveries with `since < seq <= nextBallSeq - 1`, drains buffered live events without gaps or duplicates, and transitions synchronously to live streaming (`ball`, `commentary`, and `chat` events).
+- Clients connect to `/ws?matchId=<id>&since=<lastSeq>` (default `since=0`; `wss://` in HTTPS production).
+- On upgrade, the backend subscribes to `matchEventHub` in buffering mode, reads `Match.nextBallSeq`, replays persisted deliveries with `since < seq <= nextBallSeq - 1`, drains buffered live events without gaps or duplicates, and transitions synchronously to live streaming.
+- Event payloads are JSON objects with `type`: `{ "type": "ball", "seq": ..., ... }`, `{ "type": "commentary", "commentary": { ... } }`, and `{ "type": "chat", "message": { ... } }`.
 - On disconnect, `useLiveMatch` reconnects with exponential backoff (`1s` up to `15s`) passing its latest seen `seq` as `since`.
 
 ## Feature Status Table
@@ -141,6 +143,7 @@ node --test frontend/src/hooks/live-match-state.test.js
 
 ## Known Limitations
 
-- **Unverified Live AI Integration:** External Groq API calls were not run during final verification due to exhausted provider quota; all AI behavior is verified via mocked provider tests.
-- **No Load / Live DB Integration Suite:** Automated tests use in-memory/mocked database doubles; multi-client load testing (e.g., 50+ concurrent WebSocket clients) and live PostgreSQL integration were not executed in this environment.
+- **Unverified Live AI Integration:** External Groq API calls were not run during final verification due to exhausted provider quota; all AI behavior is verified via mocked provider tests. When the provider is unconfigured, rate-limited, or unavailable, commentary falls back to rule-based text, chat moderation falls back to local moderation, and Ask the Match returns `503`.
+- **Free-Tier Hosting Cold Starts:** On Render's Free Web Service tier, the backend spins down after 15 minutes of inactivity, pausing the 3-second simulator until the next request triggers a ~50–60s cold start.
+- **No Load / Live DB Integration Suite:** Automated tests use in-memory/mocked database doubles; multi-client load testing (e.g., 50+ concurrent WebSocket clients or 100k-user scale) and live PostgreSQL integration were not executed in this environment.
 - **Ask the Match Scope:** Only the 6 structured cricket intents above are answered; open-ended analytical questions intentionally return the unavailable-data response to prevent fabricated statistics.

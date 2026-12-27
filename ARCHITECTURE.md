@@ -4,6 +4,8 @@ Krikbuzz Live is a JavaScript npm workspace application split into a React/Vite 
 
 ## System Architecture
 
+- **HTTP & CORS Entry (`backend/src/app.js`, `server.js`):** `server.js` binds HTTP + WebSockets to `0.0.0.0` on `env.PORT`. `app.js` applies `createCorsMiddleware(env.CORS_ORIGIN)` (always allowing `http://localhost:5173` and `http://127.0.0.1:5173` plus configured production origins) before routing `/api/health`, `/api/auth`, and `/api/matches`.
+
 ```mermaid
 flowchart LR
   Client["React + Vite Client (frontend/)"]
@@ -72,7 +74,7 @@ flowchart LR
 
 ## Scalability Limitations & Path to 100k Concurrent Fans
 
-- **Current Bottlenecks:** A single Node.js process holds all WebSocket connections and `matchEventHub` listeners in memory; `getScoreboard` and `ask-match` run aggregate queries on `Ball` per request; simulator, HTTP API, and AI background tasks share one event loop.
+- **Current Bottlenecks (Unbenchmarked at Scale):** A single Node.js process holds all WebSocket connections and `matchEventHub` listeners in memory; `getScoreboard` and `ask-match` run aggregate queries on `Ball` per request; simulator, HTTP API, and AI background tasks share one event loop. On Render's Free tier, 15 minutes of inactivity spins down the process (~50–60s cold start), pausing the simulator until wake-up. Neither 50-client nor 100k-user load testing has been executed.
 - **Changes for 100k Concurrent Fans:**
   1. Separate the simulator into a dedicated writer service and scale stateless API/WebSocket edge nodes horizontally behind a load balancer.
   2. Replace the in-memory `matchEventHub` with Redis Pub/Sub (or a dedicated fan-out broker) so all WebSocket nodes receive `ball`, `commentary`, and `chat` events.
