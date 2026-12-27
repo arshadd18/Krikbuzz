@@ -11,26 +11,14 @@ import { matchEventHub } from './realtime/ball-event-hub.js';
 import { attachLiveBallFeed } from './realtime/live-ball-feed.js';
 import { createPredictionsService } from './modules/predictions/predictions.service.js';
 import { createCommentaryService, scheduleBallCommentary } from './modules/ai/commentary.service.js';
-import { createLlmProviderFromEnvironment } from './modules/ai/llm-provider.js';
-import { createAiRequestCoordinator } from './modules/ai/ai-request-coordinator.js';
+import { getSharedAiProvider } from './modules/ai/ai-runtime.js';
 import { registerDemoDeliveryPersistence } from './simulator/manual-delivery.js';
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const predictions = createPredictionsService(prisma);
-  const configuredProvider = createLlmProviderFromEnvironment(process.env, { timeoutMs: env.AI_PROVIDER_TIMEOUT_MS });
-  const llmProvider = configuredProvider ? createAiRequestCoordinator(configuredProvider, {
-    commentaryDailyBudget: env.AI_COMMENTARY_REQUESTS_PER_DAY,
-    interactiveQueueLimit: env.AI_INTERACTIVE_QUEUE_LIMIT,
-    rateLimitFallbackMs: env.AI_RATE_LIMIT_FALLBACK_MS,
-    rateLimitMaxBackoffMs: env.AI_RATE_LIMIT_MAX_BACKOFF_MS,
-  }) : null;
+  const llmProvider = getSharedAiProvider(env);
   const commentary = createCommentaryService(prisma, {
     provider: llmProvider,
-    samplingPolicy: {
-      boundaries: env.AI_COMMENTARY_SAMPLE_BOUNDARIES,
-      wickets: env.AI_COMMENTARY_SAMPLE_WICKETS,
-      overCompletions: env.AI_COMMENTARY_SAMPLE_OVER_COMPLETIONS,
-    },
   });
   startBackend({
     database: prisma,

@@ -109,10 +109,9 @@ export function createCommentaryService(database, {
   provider = null,
   logger = console,
   shouldGenerateAi,
-  samplingPolicy = {},
 } = {}) {
   const generatingBallIds = new Set();
-  const shouldSample = shouldGenerateAi ?? ((ball) => isHighSignalDelivery(ball, samplingPolicy));
+  const shouldSample = shouldGenerateAi ?? (() => true);
 
   return {
     async generateAndSave(ballId) {

@@ -4,7 +4,8 @@ import { createCommentaryService, scheduleBallCommentary } from '../src/modules/
 import { createAiController } from '../src/modules/ai/ai.controller.js';
 import { createAskMatchService, UNAVAILABLE_ANSWER } from '../src/modules/ai/ask-match.service.js';
 import { createOpenAiCompatibleProvider, createLlmProviderFromEnvironment } from '../src/modules/ai/llm-provider.js';
-import { createAiRateLimiter } from '../src/modules/ai/ai.rate-limit.js';
+import { createSharedAiProvider } from '../src/modules/ai/ai-runtime.js';
+import { createModerationService } from '../src/modules/chat/chat.moderation.js';
 
 function commentaryDatabase(ball) {
   const state = { ball: structuredClone(ball), updateCalls: 0 };
@@ -156,15 +157,18 @@ test('commentary does not invoke a provider when unconfigured and avoids duplica
   assert.equal(state.updateCalls, 1);
 });
 
-test('commentary sampling calls AI for boundaries, wickets, and over completions but not ordinary deliveries', async () => {
+import { createAiRateLimiter } from '../src/modules/ai/ai.rate-limit.js';
+
+test('commentary attempts AI for every delivery including ordinary dot balls and falls back on failure', async () => {
   let providerCalls = 0;
   const provider = { async complete(input) {
     providerCalls += 1;
     return JSON.parse(input.userPrompt).allowedLines[0];
   } };
   const deliveries = [
-    { ...persistedBall, id: 'ordinary', batterRuns: 1, wideRuns: 0, totalRuns: 1, isLegal: true, legalBallNumber: 1 },
-    { ...persistedBall, id: 'boundary', batterRuns: 4, wideRuns: 0, totalRuns: 4, isLegal: true, legalBallNumber: 2 },
+    { ...persistedBall, id: 'dot', batterRuns: 0, wideRuns: 0, totalRuns: 0, isLegal: true, legalBallNumber: 1 },
+    { ...persistedBall, id: 'single', batterRuns: 1, wideRuns: 0, totalRuns: 1, isLegal: true, legalBallNumber: 2 },
+    { ...persistedBall, id: 'boundary', batterRuns: 4, wideRuns: 0, totalRuns: 4, isLegal: true, legalBallNumber: 3 },
     { ...persistedBall, id: 'wicket', isWicket: true, wicketType: 'BOWLED', dismissedBatter: 'Asha' },
     { ...persistedBall, id: 'over-end', batterRuns: 0, wideRuns: 0, totalRuns: 0, isLegal: true, legalBallNumber: 6 },
   ];
@@ -175,9 +179,20 @@ test('commentary sampling calls AI for boundaries, wickets, and over completions
     results.push(await createCommentaryService(database, { provider }).generateAndSave(ball.id));
   }
 
-  assert.equal(providerCalls, 3);
-  assert.equal(results[0].source, 'rule-based-fallback');
-  assert.equal(results.slice(1).every((result) => result.source === 'llm'), true);
+  assert.equal(providerCalls, 5);
+  assert.equal(results.every((result) => result.source === 'llm'), true);
+
+  const failingResults = [];
+  for (const ball of deliveries) {
+    const { database, state } = commentaryDatabase(ball);
+    const saved = await createCommentaryService(database, {
+      provider: { async complete() { throw new Error('provider down'); } },
+      logger: { error() {} },
+    }).generateAndSave(ball.id);
+    failingResults.push(saved);
+    assert.equal(state.ball.commentary, saved.commentary);
+  }
+  assert.equal(failingResults.every((result) => result.source === 'rule-based-fallback'), true);
 });
 
 test('existing commentary is never overwritten or sent back to the provider', async () => {
@@ -246,15 +261,26 @@ test('commentary event is published only after the saved commentary is persisted
   assert.equal(events[0].commentary, state.ball.commentary);
 });
 
-function askDatabase({ match = { id: 'demo', homeTeam: 'India', awayTeam: 'Australia', venue: 'Delhi', status: 'LIVE' }, innings = [{ id: 'inn-1', inningsNumber: 1, battingTeam: 'India', bowlingTeam: 'Australia', status: 'IN_PROGRESS' }] } = {}) {
+function askDatabase({
+  match = { id: 'demo', homeTeam: 'India', awayTeam: 'Australia', venue: 'Delhi', status: 'LIVE' },
+  innings = [{ id: 'inn-1', inningsNumber: 1, battingTeam: 'India', bowlingTeam: 'Australia', status: 'IN_PROGRESS' }],
+  batterBalls = [
+    { batter: 'Asha', batterRuns: 14 },
+    { batter: 'Zara', batterRuns: 21 },
+    { batter: 'Asha', batterRuns: 12 },
+  ],
+  totalRuns = 48,
+  wickets = 2,
+  legalBalls = 15,
+} = {}) {
   const calls = [];
   const database = {
     match: { async findUnique(query) { calls.push(['match', query]); return match; } },
     innings: { async findMany(query) { calls.push(['innings', query]); return innings; } },
     ball: {
-      async aggregate(query) { calls.push(['aggregate', query]); return { _sum: { totalRuns: 42 }, _count: { _all: 12 } }; },
-      async count(query) { calls.push(['count', query]); return query.where.isWicket ? 2 : 12; },
-      async findMany(query) { calls.push(['recentBalls', query]); return [{ seq: 12, overNumber: 2, batter: 'Asha', totalRuns: 4 }]; },
+      async aggregate(query) { calls.push(['aggregate', query]); return { _sum: { totalRuns }, _count: { _all: legalBalls } }; },
+      async count(query) { calls.push(['count', query]); return query.where.isWicket ? wickets : legalBalls; },
+      async findMany(query) { calls.push(['batterBalls', query]); return batterBalls; },
     },
   };
   return { database, calls };
@@ -264,33 +290,58 @@ function responseMock() {
   return { statusCode: 200, body: undefined, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
 }
 
-test('Ask the Match sends a limited persisted context to the configured provider', async () => {
-  const { database, calls } = askDatabase();
-  let providedContext;
-  const provider = { async complete(input) {
-    providedContext = JSON.parse(input.userPrompt);
-    return JSON.stringify({ supported: true, answer: 'India has scored 42 runs.' });
-  } };
-  const service = createAskMatchService(database, { provider });
-  const answer = await service.answer({ matchId: 'demo', question: 'How many runs has India scored?', clientKey: 'test-client' });
-  assert.equal(answer, 'India has scored 42 runs.');
-  assert.equal(providedContext.context.match.id, 'demo');
-  assert.equal(providedContext.context.innings[0].totalRuns, 42);
-  assert.equal(providedContext.context.innings[0].wickets, 2);
-  assert.equal(providedContext.context.innings[0].recentDeliveries[0].seq, 12);
-  assert.equal(calls.find((call) => call[0] === 'recentBalls')[1].take, 12);
+test('Ask the Match answers all supported intents from persisted database facts', async () => {
+  const { database } = askDatabase();
+  const cases = [
+    ['CURRENT_BATTING_TEAM', 'Who is batting?', 'India are currently batting in innings 1.'],
+    ['CURRENT_SCORE', 'What is the score?', 'India are 48/2 in 2.3 overs.'],
+    ['WICKETS', 'How many wickets?', 'India have lost 2 wickets in innings 1.'],
+    ['OVERS', 'How many overs?', '2.3 overs have been bowled in innings 1.'],
+    ['VENUE', 'Where is the match?', 'The match is being played at Delhi.'],
+    ['TOP_SCORER', 'Who is the top scorer?', 'Asha is the top scorer in innings 1 with 26 runs.'],
+  ];
+
+  for (const [intent, question, expected] of cases) {
+    const service = createAskMatchService(database, {
+      provider: { async complete() { return JSON.stringify({ intent }); } },
+    });
+    const answer = await service.answer({ matchId: 'demo', question, clientKey: 'test-client' });
+    assert.equal(answer, expected);
+  }
 });
 
-test('Ask the Match returns an unavailable answer when context cannot establish the question', async () => {
+test('Ask the Match ignores fabricated model statistics and player names', async () => {
   const { database } = askDatabase();
-  const service = createAskMatchService(database, { provider: { async complete() { return JSON.stringify({ supported: false, answer: '' }); } } });
-  assert.equal(await service.answer({ matchId: 'demo', question: 'Who will win tomorrow?', clientKey: 'test-client' }), UNAVAILABLE_ANSWER);
+  const service = createAskMatchService(database, {
+    provider: {
+      async complete() {
+        return JSON.stringify({
+          intent: 'TOP_SCORER',
+          answer: 'Fake Batter scored 999 runs at Mars Stadium.',
+          player: 'Fake Batter',
+        });
+      },
+    },
+  });
+  const answer = await service.answer({ matchId: 'demo', question: 'Who has the most runs?', clientKey: 'test-client' });
+  assert.equal(answer, 'Asha is the top scorer in innings 1 with 26 runs.');
+  assert.doesNotMatch(answer, /Fake Batter|999|Mars/);
+});
+
+test('Ask the Match returns an unavailable answer for unsupported or unknown intents', async () => {
+  const { database } = askDatabase();
+  for (const intent of ['UNSUPPORTED', 'WEATHER_FORECAST']) {
+    const service = createAskMatchService(database, {
+      provider: { async complete() { return JSON.stringify({ intent }); } },
+    });
+    assert.equal(await service.answer({ matchId: 'demo', question: 'Who will win tomorrow?', clientKey: 'test-client' }), UNAVAILABLE_ANSWER);
+  }
 });
 
 test('Ask the Match rejects invalid questions and enforces request rate limits', async () => {
   const { database } = askDatabase();
   const service = createAskMatchService(database, {
-    provider: { async complete() { return JSON.stringify({ supported: true, answer: 'Stored answer.' }); } },
+    provider: { async complete() { return JSON.stringify({ intent: 'CURRENT_SCORE' }); } },
     rateLimiter: createAiRateLimiter({ maxRequests: 1, now: () => 500 }),
   });
   const controller = createAiController(service);
@@ -298,8 +349,59 @@ test('Ask the Match rejects invalid questions and enforces request rate limits',
   await controller.askMatch({ params: { id: 'demo' }, body: { question: '??' }, ip: 'test-client' }, invalid, assert.fail);
   assert.equal(invalid.statusCode, 400);
   const first = await service.answer({ matchId: 'demo', question: 'Valid question?', clientKey: 'test-client' });
-  assert.equal(first, 'Stored answer.');
+  assert.equal(first, 'India are 48/2 in 2.3 overs.');
   await assert.rejects(service.answer({ matchId: 'demo', question: 'Another valid question?', clientKey: 'test-client' }), { status: 429 });
+});
+
+test('shared AI coordinator serves commentary, Ask the Match, and moderation with interactive priority', async () => {
+  let releaseInteractive;
+  const interactiveWait = new Promise((resolve) => { releaseInteractive = resolve; });
+  const features = [];
+  const sharedCoordinator = createSharedAiProvider({
+    AI_BASE_URL: 'https://llm.example/v1',
+    AI_API_KEY: 'test-key',
+    AI_MODEL: 'test-model',
+  }, {
+    createProvider: () => ({
+      async completeDetailed(input) {
+        const payload = JSON.parse(input.userPrompt);
+        const kind = payload.allowedLines ? 'commentary' : payload.allowedIntents ? 'ask' : 'moderation';
+        features.push(kind);
+        if (kind === 'commentary') {
+          await new Promise((resolve, reject) => input.signal.addEventListener('abort', () => {
+            const error = new Error('cancelled');
+            error.code = 'AI_REQUEST_CANCELLED';
+            reject(error);
+          }, { once: true }));
+        }
+        if (kind === 'ask') {
+          await interactiveWait;
+          return { content: JSON.stringify({ intent: 'VENUE' }), rateLimit: {} };
+        }
+        return { content: JSON.stringify({ allowed: true }), rateLimit: {} };
+      },
+    }),
+  });
+
+  const { database: commentaryDb, state: commentaryState } = commentaryDatabase(persistedBall);
+  const commentary = createCommentaryService(commentaryDb, { provider: sharedCoordinator, logger: { error() {} } });
+  const { database: askDb } = askDatabase();
+  const ask = createAskMatchService(askDb, { provider: sharedCoordinator });
+  const moderation = createModerationService({ provider: sharedCoordinator });
+
+  const commentaryPromise = commentary.generateAndSave('ball-1');
+  await Promise.resolve();
+  const askPromise = ask.answer({ matchId: 'demo', question: 'Where is the match?', clientKey: 'c1' });
+  await Promise.resolve();
+  const modPromise = moderation.moderate('Great bowling!');
+  releaseInteractive();
+
+  const [commentaryResult, askResult, modResult] = await Promise.all([commentaryPromise, askPromise, modPromise]);
+  assert.equal(commentaryResult.source, 'rule-based-fallback');
+  assert.equal(commentaryState.ball.commentary, commentaryResult.commentary);
+  assert.equal(askResult, 'The match is being played at Delhi.');
+  assert.equal(modResult.allowed, true);
+  assert.deepEqual(features, ['commentary', 'ask', 'moderation']);
 });
 
 test('Ask the Match handles provider failure without exposing provider details', async () => {
