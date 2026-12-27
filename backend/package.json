@@ -1,9 +1,37 @@
-﻿{
-  "name": "@krikbuzz/backend",
-  "private": true,
-  "version": "0.1.0",
-  "type": "module",
-  "scripts": { "dev": "tsx watch src/server.ts", "build": "tsc", "start": "node dist/server.js" },
-  "dependencies": { "@prisma/client": "latest", "dotenv": "latest", "express": "latest", "ws": "latest", "zod": "latest" },
-  "devDependencies": { "@types/express": "latest", "@types/node": "latest", "@types/ws": "latest", "prisma": "latest", "tsx": "latest", "typescript": "latest" }
+{
+    "name": "@krikbuzz/backend",
+    "private": true,
+    "version": "0.1.0",
+    "type": "module",
+    "scripts": {
+        "dev": "node --watch src/server.js",
+        "build": "node --check src/app.js && node --check src/server.js && node --check src/config/env.js && node --check src/lib/prisma.js",
+        "start": "node src/server.js",
+        "db:generate": "prisma generate",
+        "db:migrate": "prisma migrate dev",
+        "db:deploy": "prisma migrate deploy",
+        "db:seed": "prisma db seed",
+        "test": "node --test"
+    },
+    "prisma": {
+        "seed": "node prisma/seed.js"
+    },
+    "dependencies": {
+        "@prisma/adapter-pg": "7.10.1",
+        "@prisma/client": "7.10.1",
+        "bcryptjs": "^3.0.2",
+        "dotenv": "latest",
+        "express": "latest",
+        "jsonwebtoken": "^9.0.2",
+        "pg": "8.23.1",
+        "ws": "latest",
+        "zod": "latest"
+    },
+    "devDependencies": {
+        "@prisma/config": "7.10.1",
+        "@prisma/engines": "7.10.1",
+        "@prisma/studio-core": "0.33.0",
+        "prisma": "7.10.1",
+        "supertest": "^7.1.1"
+    }
 }
